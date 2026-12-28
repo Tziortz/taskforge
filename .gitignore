@@ -17,3 +17,6 @@ venv/
 .DS_Store
 .vscode/
 .idea/
+# Test and tool artifacts
+.coverage
+.ruff_cache/
