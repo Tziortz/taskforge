@@ -11,6 +11,7 @@ from app.jobs.repository import (
     claim_job,
     complete_job,
     create_job,
+    fail_job,
     recover_expired_jobs,
 )
 
@@ -222,3 +223,130 @@ def test_fencing_rejects_stale_worker(job_ids):
         )
         assert valid_result is True
         conn.commit()
+
+
+def test_failure_schedules_retry(job_ids):
+    job = make_job(job_ids, max_attempts=3)
+
+    with get_connection() as conn:
+        claim = claim_job(conn, "retry-worker", lease_seconds=30)
+        assert claim is not None
+        assert claim["id"] == job["id"]
+        conn.commit()
+
+    with get_connection() as conn:
+        failed = fail_job(
+            conn,
+            job["id"],
+            "retry-worker",
+            claim["lease_token"],
+            claim["lease_generation"],
+            "Temporary service failure",
+            base_delay_seconds=2,
+            max_delay_seconds=10,
+        )
+        assert failed is True
+        conn.commit()
+
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT status, attempts, available_at, last_error,
+                   locked_by, lease_token
+            FROM jobs WHERE id = %s
+            """,
+            (job["id"],),
+        )
+        row = cur.fetchone()
+
+    assert row["status"] == "queued"
+    assert row["attempts"] == 1
+    assert row["last_error"] == "Temporary service failure"
+    assert row["available_at"] > job["created_at"]
+    assert row["locked_by"] is None
+    assert row["lease_token"] is None
+
+
+def test_failure_exhaustion_marks_job_dead(job_ids):
+    job = make_job(job_ids, max_attempts=1)
+
+    with get_connection() as conn:
+        claim = claim_job(conn, "final-attempt-worker", lease_seconds=30)
+        assert claim is not None
+        assert claim["id"] == job["id"]
+        conn.commit()
+
+    with get_connection() as conn:
+        failed = fail_job(
+            conn,
+            job["id"],
+            "final-attempt-worker",
+            claim["lease_token"],
+            claim["lease_generation"],
+            "Permanent processing failure",
+        )
+        assert failed is True
+        conn.commit()
+
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT status, attempts, last_error, completed_at,
+                   locked_by, lease_token
+            FROM jobs WHERE id = %s
+            """,
+            (job["id"],),
+        )
+        row = cur.fetchone()
+
+    assert row["status"] == "dead"
+    assert row["attempts"] == 1
+    assert row["last_error"] == "Permanent processing failure"
+    assert row["completed_at"] is not None
+    assert row["locked_by"] is None
+    assert row["lease_token"] is None
+
+
+def test_stale_worker_cannot_fail_reclaimed_job(job_ids):
+    job = make_job(job_ids, max_attempts=3)
+
+    with get_connection() as conn:
+        worker_a = claim_job(conn, "retry-worker-A", lease_seconds=1)
+        assert worker_a is not None
+        assert worker_a["id"] == job["id"]
+        conn.commit()
+
+    time.sleep(1.2)
+
+    with get_connection() as conn:
+        recovered = recover_expired_jobs(conn)
+        assert recovered >= 1
+        conn.commit()
+
+    with get_connection() as conn:
+        worker_b = claim_job(conn, "retry-worker-B", lease_seconds=30)
+        assert worker_b is not None
+        assert worker_b["id"] == job["id"]
+        conn.commit()
+
+    with get_connection() as conn:
+        stale_failure = fail_job(
+            conn,
+            job["id"],
+            "retry-worker-A",
+            worker_a["lease_token"],
+            worker_a["lease_generation"],
+            "Late failure from stale worker",
+        )
+        assert stale_failure is False
+        conn.rollback()
+
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT status, locked_by FROM jobs WHERE id = %s",
+            (job["id"],),
+        )
+        row = cur.fetchone()
+
+    assert row["status"] == "running"
+    assert row["locked_by"] == "retry-worker-B"

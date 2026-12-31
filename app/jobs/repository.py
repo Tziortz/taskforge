@@ -202,3 +202,88 @@ def recover_expired_jobs(conn: psycopg.Connection) -> int:
         )
 
         return len(cur.fetchall())
+
+
+def fail_job(
+    conn: psycopg.Connection,
+    job_id,
+    worker_id: str,
+    lease_token,
+    lease_generation: int,
+    error: str,
+    base_delay_seconds: float = 5.0,
+    max_delay_seconds: float = 300.0,
+) -> bool:
+    """Record a job failure and schedule a retry or mark it dead.
+
+    Only the current owner of an unexpired lease may report failure.
+    Retry delays grow exponentially and are capped by max_delay_seconds.
+    The caller controls the transaction.
+    """
+
+    if not isinstance(worker_id, str) or not worker_id.strip():
+        raise ValueError("worker_id must be a non-empty string")
+
+    if not isinstance(error, str) or not error.strip():
+        raise ValueError("error must be a non-empty string")
+
+    if (
+        isinstance(base_delay_seconds, bool)
+        or not isinstance(base_delay_seconds, (int, float))
+        or isinstance(max_delay_seconds, bool)
+        or not isinstance(max_delay_seconds, (int, float))
+        or not (0 <= base_delay_seconds <= max_delay_seconds)
+        or max_delay_seconds <= 0
+    ):
+        raise ValueError(
+            "delays must be numeric, non-negative, and max_delay_seconds "
+            "must be greater than zero and at least base_delay_seconds"
+        )
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE jobs
+            SET
+                status = CASE
+                    WHEN attempts >= max_attempts THEN 'dead'
+                    ELSE 'queued'
+                END,
+                available_at = CASE
+                    WHEN attempts >= max_attempts THEN available_at
+                    ELSE NOW() + (
+                        LEAST(
+                            %s * POWER(2, attempts - 1),
+                            %s
+                        ) * INTERVAL '1 second'
+                    )
+                END,
+                locked_by = NULL,
+                lease_expires_at = NULL,
+                lease_token = NULL,
+                last_error = %s,
+                updated_at = NOW(),
+                completed_at = CASE
+                    WHEN attempts >= max_attempts THEN NOW()
+                    ELSE NULL
+                END
+            WHERE
+                id = %s
+                AND status = 'running'
+                AND locked_by = %s
+                AND lease_token = %s
+                AND lease_generation = %s
+                AND lease_expires_at > NOW()
+            """,
+            (
+                base_delay_seconds,
+                max_delay_seconds,
+                error,
+                job_id,
+                worker_id,
+                lease_token,
+                lease_generation,
+            ),
+        )
+
+        return cur.rowcount == 1
