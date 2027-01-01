@@ -287,3 +287,55 @@ def fail_job(
         )
 
         return cur.rowcount == 1
+
+
+def renew_lease(
+    conn: psycopg.Connection,
+    job_id: UUID,
+    worker_id: str,
+    lease_token: UUID,
+    lease_generation: int,
+    lease_seconds: int = 30,
+) -> bool:
+    """Extend the current worker's unexpired lease.
+
+    The lease token and generation remain unchanged.
+    Returns False if the lease is expired or ownership is stale.
+    The caller controls the transaction.
+    """
+
+    if not isinstance(worker_id, str) or not worker_id.strip():
+        raise ValueError("worker_id must be a non-empty string")
+
+    if (
+        isinstance(lease_seconds, bool)
+        or not isinstance(lease_seconds, int)
+        or lease_seconds < 1
+    ):
+        raise ValueError("lease_seconds must be a positive integer")
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE jobs
+            SET
+                lease_expires_at = clock_timestamp() + (%s * INTERVAL '1 second'),
+                updated_at = clock_timestamp()
+            WHERE
+                id = %s
+                AND status = 'running'
+                AND locked_by = %s
+                AND lease_token = %s
+                AND lease_generation = %s
+                AND lease_expires_at > clock_timestamp()
+            """,
+            (
+                lease_seconds,
+                job_id,
+                worker_id,
+                lease_token,
+                lease_generation,
+            ),
+        )
+
+        return cur.rowcount == 1
