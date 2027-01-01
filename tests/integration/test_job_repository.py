@@ -13,6 +13,7 @@ from app.jobs.repository import (
     create_job,
     fail_job,
     recover_expired_jobs,
+    renew_lease,
 )
 
 
@@ -350,3 +351,117 @@ def test_stale_worker_cannot_fail_reclaimed_job(job_ids):
 
     assert row["status"] == "running"
     assert row["locked_by"] == "retry-worker-B"
+
+
+def test_current_lease_owner_can_renew(job_ids):
+    make_job(job_ids)
+
+    with get_connection() as conn:
+        job = claim_job(conn, "pytest-renew-worker", lease_seconds=30)
+
+        assert job is not None
+
+        original_expiry = job["lease_expires_at"]
+        original_token = job["lease_token"]
+        original_generation = job["lease_generation"]
+
+        renewed = renew_lease(
+            conn,
+            job["id"],
+            "pytest-renew-worker",
+            original_token,
+            original_generation,
+            lease_seconds=60,
+        )
+
+        assert renewed is True
+
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT lease_expires_at, lease_token, lease_generation
+                FROM jobs
+                WHERE id = %s
+                """,
+                (job["id"],),
+            )
+            updated = cur.fetchone()
+
+        assert updated["lease_expires_at"] > original_expiry
+        assert updated["lease_token"] == original_token
+        assert updated["lease_generation"] == original_generation
+
+
+def test_expired_lease_cannot_be_renewed(job_ids):
+    make_job(job_ids)
+
+    with get_connection() as conn:
+        job = claim_job(conn, "pytest-expired-renew-worker", lease_seconds=1)
+        assert job is not None
+
+        time.sleep(1.2)
+
+        renewed = renew_lease(
+            conn,
+            job["id"],
+            "pytest-expired-renew-worker",
+            job["lease_token"],
+            job["lease_generation"],
+            lease_seconds=30,
+        )
+
+        assert renewed is False
+
+
+def test_stale_worker_cannot_renew_reclaimed_lease(job_ids):
+    make_job(job_ids)
+
+    with get_connection() as conn:
+        first_claim = claim_job(
+            conn,
+            "pytest-old-renew-worker",
+            lease_seconds=1,
+        )
+        assert first_claim is not None
+
+    time.sleep(1.2)
+
+    with get_connection() as conn:
+        recovered = recover_expired_jobs(conn)
+        assert recovered == 1
+
+        second_claim = claim_job(
+            conn,
+            "pytest-new-renew-worker",
+            lease_seconds=30,
+        )
+        assert second_claim is not None
+
+        assert second_claim["id"] == first_claim["id"]
+
+        renewed = renew_lease(
+            conn,
+            first_claim["id"],
+            "pytest-old-renew-worker",
+            first_claim["lease_token"],
+            first_claim["lease_generation"],
+            lease_seconds=60,
+        )
+
+        assert renewed is False
+
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT status, locked_by, lease_token, lease_generation
+                FROM jobs
+                WHERE id = %s
+                """,
+                (first_claim["id"],),
+            )
+            current = cur.fetchone()
+
+        assert current["status"] == "running"
+        assert current["locked_by"] == "pytest-new-renew-worker"
+        assert current["lease_token"] == second_claim["lease_token"]
+        assert current["lease_generation"] == second_claim["lease_generation"]
